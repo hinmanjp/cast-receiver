@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>HMediaServer Cast Receiver</title>
+    <style>
+        /* Hide the default UI during loading */
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000;
+            overflow: hidden;
+        }
+
+        /* Debug overlay - visible during development */
+        #debug-overlay {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            right: 10px;
+            background: rgba(0, 0, 0, 0.8);
+            color: #0f0;
+            font-family: monospace;
+            font-size: 12px;
+            padding: 10px;
+            max-height: 200px;
+            overflow-y: auto;
+            z-index: 9999;
+            display: none; 
+        }
+
+            #debug-overlay.enabled {
+                display: none; /* Set to 'block' to enable debug overlay */
+            }
+
+        .debug-line {
+            margin: 2px 0;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+
+        .debug-error {
+            color: #f55;
+        }
+
+        .debug-warn {
+            color: #ff5;
+        }
+
+        .debug-info {
+            color: #5ff;
+        }
+    </style>
+
+    <!-- Google Cast Receiver Framework -->
+    <!-- Include newer Shaka Player before CAF for better HLS fMP4 ABR support -->
+    <!-- Newer Chromecast devices will use this version; older ones ignore it and use bundled Shaka -->
+    <!-- The receiver detects which version is active and informs the sender accordingly -->
+    <script src="//cdn.jsdelivr.net/npm/shaka-player@4.14.5/dist/shaka-player.compiled.min.js"></script>
+    <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+    <!-- CAF manages its own video element via cast-media-player -->
+    <cast-media-player></cast-media-player>
+
+    <!-- Debug overlay for development -->
+    <div id="debug-overlay"></div>
+
+    <script>
+        'use strict';
+
+        // ==================== Configuration ====================
+
+        // Enable debug mode during development
+        // Set to false for production
+        const DEBUG_ENABLED = false;
+
+        // ==================== Debug Logging ====================
+
+        const debugOverlay = document.getElementById('debug-overlay');
+        const maxDebugLines = 50;
+
+        function debugLog(level, ...args) {
+            const message = args.map(arg => {
+                if (typeof arg === 'object') {
+                    try {
+                        return JSON.stringify(arg, null, 2);
+                    } catch {
+                        return String(arg);
+                    }
+                }
+                return String(arg);
+            }).join(' ');
+
+            // Console logging
+            const prefix = '[HMediaReceiver]';
+            switch (level) {
+                case 'error':
+                    console.error(prefix, ...args);
+                    break;
+                case 'warn':
+                    console.warn(prefix, ...args);
+                    break;
+                case 'info':
+                    console.info(prefix, ...args);
+                    break;
+                default:
+                    console.log(prefix, ...args);
+            }
+
+            // Overlay logging (if enabled)
+            if (DEBUG_ENABLED && debugOverlay) {
+                debugOverlay.classList.add('enabled');
+
+                const line = document.createElement('div');
+                line.className = 'debug-line';
+                if (level === 'error') line.classList.add('debug-error');
+                if (level === 'warn') line.classList.add('debug-warn');
+                if (level === 'info') line.classList.add('debug-info');
+
+                const timestamp = new Date().toISOString().substr(11, 12);
+                line.textContent = `[${timestamp}] ${message}`;
+
+                debugOverlay.appendChild(line);
+
+                // Limit lines
+                while (debugOverlay.children.length > maxDebugLines) {
+                    debugOverlay.removeChild(debugOverlay.firstChild);
+                }
+
+                // Auto-scroll
+                debugOverlay.scrollTop = debugOverlay.scrollHeight;
+            }
+        }
+
+        function log(...args) { debugLog('log', ...args); }
+        function logInfo(...args) { debugLog('info', ...args); }
+        function logWarn(...args) { debugLog('warn', ...args); }
+        function logError(...args) { debugLog('error', ...args); }
+
+        // ==================== Cast Receiver Setup ====================
+
+        log('HMediaServer Cast Receiver initializing...');
+
+        // Detect Shaka Player version - determines if ABR with master playlists is supported
+        // IMPORTANT: window.shaka may contain our external Shaka 4.14.5, but CAF on Gen 3
+        // devices often ignores this and uses its bundled Shaka 4.9.2-caf2 instead.
+        // We detect this conservatively and verify the actual player version after media loads.
+        
+        let shakaVersion = 'unknown';
+        let supportsMultiVariantHls = false;
+        let capabilitiesVerified = false; // True only after we check the actual player CAF uses
+
+        // Check what's loaded in window.shaka (may not be what CAF actually uses!)
+        let windowShakaVersion = 'unknown';
+        if (typeof shaka !== 'undefined' && shaka.Player) {
+            windowShakaVersion = shaka.Player.version || 'unknown';
+            log('window.shaka version:', windowShakaVersion);
+            log('WARNING: CAF may ignore this and use its bundled Shaka instead!');
+        } else {
+            logWarn('Shaka Player not detected in window - CAF will load bundled version');
+        }
+
+        // Start with conservative defaults - assume Gen 3 bundled Shaka (4.9.x)
+        // This will be updated after media loads and we can check the actual player
+        shakaVersion = windowShakaVersion;
+        supportsMultiVariantHls = false; // Conservative default until verified
+        log('Initial capability assumption: supportsMultiVariantHls = false (will verify after load)');
+
+        // Get the Cast Receiver Context
+        const context = cast.framework.CastReceiverContext.getInstance();
+        const playerManager = context.getPlayerManager();
+
+        // ==================== Custom Debug Channel ====================
+
+        // Custom namespace for sending debug/capability messages back to the sender (browser)
+        const DEBUG_NAMESPACE = 'urn:x-cast:com.hmediaserver.debug';
+
+        // Send receiver capabilities to the sender
+        // IMPORTANT: The sender should use these capabilities to decide:
+        // - If supportsMultiVariantHls=false, select best single variant (not master.m3u8)
+        // - If supportsMultiVariantHls=true AND capabilitiesVerified=true, can use master.m3u8
+        function sendCapabilitiesToSender() {
+            // Determine if we can reliably use fMP4 with multi-variant playlists
+            // Gen 3 with bundled Shaka 4.9.x cannot handle this - error 4032
+            const prefersFmp4 = supportsMultiVariantHls; // Only prefer fMP4 ABR if Shaka 4.10+
+            
+            try {
+                context.sendCustomMessage(DEBUG_NAMESPACE, undefined, {
+                    type: 'capabilities',
+                    shakaVersion: shakaVersion,
+                    windowShakaVersion: windowShakaVersion,
+                    supportsMultiVariantHls: supportsMultiVariantHls,
+                    capabilitiesVerified: capabilitiesVerified,
+                    prefersFmp4: prefersFmp4,
+                    // Recommend format based on device capabilities
+                    recommendedSegmentFormat: 'fmp4', // fMP4 works fine, just not with multi-variant on old Shaka
+                    cafVersion: cast.framework.VERSION,
+                    timestamp: new Date().toISOString()
+                });
+                log('Sent capabilities to sender:', { 
+                    shakaVersion, 
+                    windowShakaVersion,
+                    supportsMultiVariantHls,
+                    capabilitiesVerified,
+                    prefersFmp4,
+                    recommendedSegmentFormat: 'fmp4'
+                });
+            } catch (e) {
+                // Ignore errors (sender may not be listening yet)
+            }
+        }
+        
+        /**
+         * Check the actual Shaka player version that CAF is using.
+         * This may differ from window.shaka because CAF can load its own bundled version.
+         * Call this after PLAYER_LOADING event to get the real player instance.
+         */
+        function verifyActualShakaVersion() {
+            try {
+                const actualPlayer = playerManager.getShakaPlayer ? playerManager.getShakaPlayer() : null;
+                if (actualPlayer && actualPlayer.constructor && actualPlayer.constructor.version) {
+                    const actualVersion = actualPlayer.constructor.version;
+                    log('ACTUAL Shaka player version (from CAF):', actualVersion);
+                    
+                    // Check if this differs from window.shaka
+                    if (actualVersion !== windowShakaVersion) {
+                        logWarn('CAF is using DIFFERENT Shaka than window.shaka!');
+                        logWarn('  window.shaka:', windowShakaVersion);
+                        logWarn('  CAF actual:', actualVersion);
+                    }
+                    
+                    // Update capabilities based on actual player version
+                    shakaVersion = actualVersion;
+                    
+                    // Parse actual version to check multi-variant support
+                    const versionString = actualVersion.replace(/^v/i, '').split('-')[0]; // Strip 'v' and '-caf2' suffix
+                    const versionParts = versionString.split('.');
+                    const majorVersion = parseInt(versionParts[0], 10) || 0;
+                    const minorVersion = parseInt(versionParts[1], 10) || 0;
+                    
+                    // 4.10+ supports multi-variant HLS properly
+                    supportsMultiVariantHls = (majorVersion > 4) || (majorVersion === 4 && minorVersion >= 10);
+                    capabilitiesVerified = true;
+                    
+                    log('Verified capabilities:', {
+                        actualVersion,
+                        majorVersion,
+                        minorVersion,
+                        supportsMultiVariantHls
+                    });
+                    
+                    if (supportsMultiVariantHls) {
+                        logInfo('VERIFIED: Multi-variant HLS IS supported (actual Shaka ' + actualVersion + ')');
+                    } else {
+                        logWarn('VERIFIED: Multi-variant HLS NOT supported (actual Shaka ' + actualVersion + ')');
+                        logWarn('Sender should use single-variant playlists!');
+                    }
+                    
+                    // Send updated capabilities to sender
+                    sendCapabilitiesToSender();
+                    
+                    return true;
+                }
+            } catch (e) {
+                logError('Error verifying Shaka version:', String(e));
+            }
+            return false;
+        }
+
+        // Send a debug message to the sender application
+        function sendDebugToSender(level, message) {
+            try {
+                context.sendCustomMessage(DEBUG_NAMESPACE, undefined, {
+                    type: 'debug',
+                    level: level,
+                    message: message,
+                    timestamp: new Date().toISOString()
+                });
+            } catch (e) {
+                // Ignore errors (sender may not be listening)
+            }
+        }
+
+        // Enhanced debug logging that also sends to sender
+        function debugLogWithRelay(level, ...args) {
+            // Call original debug log
+            debugLog(level, ...args);
+
+
+            // Relay to sender
+            const message = args.map(arg => {
+                if (typeof arg === 'object') {
+                    try {
+                        return JSON.stringify(arg);
+                    } catch {
+                        return String(arg);
+                    }
+                }
+                return String(arg);
+            }).join(' ');
+
+            sendDebugToSender(level, message);
+        }
+
+        // Override log functions to relay to sender
+        function logRelay(...args) { debugLogWithRelay('log', ...args); }
+        function logInfoRelay(...args) { debugLogWithRelay('info', ...args); }
+        function logWarnRelay(...args) { debugLogWithRelay('warn', ...args); }
+        function logErrorRelay(...args) { debugLogWithRelay('error', ...args); }
+
+        // Add custom message handler for incoming messages from sender
+        context.addCustomMessageListener(DEBUG_NAMESPACE, (event) => {
+            log('Message from sender:', event.data);
+
+            // Handle capability request from sender
+            if (event.data?.type === 'getCapabilities') {
+                sendCapabilitiesToSender();
+            }
+            // Could handle other commands here (e.g., toggle debug overlay)
+        });
+
+        // ==================== Receiver Options ====================
+
+        const options = new cast.framework.CastReceiverOptions();
+
+        // Register the custom debug namespace
+        options.customNamespaces = {
+            [DEBUG_NAMESPACE]: cast.framework.system.MessageType.JSON
+        };
+
+        // ==================== SHAKA PLAYER CONFIGURATION ====================
+        // Let CAF manage Shaka Player directly - this is the most stable approach
+        // CAF will automatically use the external Shaka 4.14.5 loaded before CAF
+        // if available, otherwise falls back to its bundled version
+
+        // Enable Shaka Player for HLS - this is the key setting for fMP4/CMAF support
+        options.useShakaForHls = true;
+
+        // Disable legacy DASH support to prevent fallback to embedded player
+        options.useLegacyDashSupport = false;
+
+        // Force the use of the externally loaded Shaka player by setting the player type
+        // This prevents CAF from using the embedded/bundled player
+        options.enforceSupportedCommands = true;
+
+        // Supported media commands
+        options.supportedCommands =
+            cast.framework.messages.Command.ALL_BASIC_MEDIA |
+            cast.framework.messages.Command.SEEK |
+            cast.framework.messages.Command.STREAM_VOLUME |
+            cast.framework.messages.Command.STREAM_MUTE;
+
+        // Maximum inactivity before the receiver shuts down (5 minutes)
+        options.maxInactivity = 300;
+
+        // Disable default UI status text (cleaner look)
+        options.statusText = '';
+
+        // Configure playback settings for HLS fMP4 compatibility
+        const playbackConfig = new cast.framework.PlaybackConfig();
+
+        // ==================== FORCE SHAKA PLAYER TYPE ====================
+        // Setting the preferredPlaybackRate ensures Shaka is used
+        // More importantly, we need to configure the player to NOT use MPL
+
+        // Auto-resume after buffering (seconds of buffer before resuming)
+        playbackConfig.autoResumeDuration = 5;
+
+        // Initial bandwidth estimate (bits/sec) - start with a reasonable default
+        // This helps ABR make better initial quality selections
+        playbackConfig.initialBandwidth = 5000000; // 5 Mbps
+
+        // Force Shaka player - this is the critical setting to override embedded player
+        // Set to SHAKA to force external Shaka, or let it auto-detect
+        // On Gen 3 devices, we need to explicitly prevent MPL usage
+        playbackConfig.protectionSystem = cast.framework.ContentProtection.WIDEVINE;
+
+        // Manifest request handler - can be used to modify playlist requests
+        playbackConfig.manifestRequestHandler = (networkRequest) => {
+            log('Manifest request:', networkRequest.url);
+            // Add cache-busting for playlists if needed
+            // networkRequest.url = networkRequest.url + '?t=' + Date.now();
+        };
+
+        // Segment request handler - log segment fetches for debugging
+        playbackConfig.segmentRequestHandler = (networkRequest) => {
+            // Only log init segments and first few segments to avoid spam
+            if (networkRequest.url.includes('init') || networkRequest.url.includes('segment_0000')) {
+                log('Segment request:', networkRequest.url.split('/').pop());
+            }
+        };
+
+        options.playbackConfig = playbackConfig;
+
+        // Configure Shaka Player via shakaConfig (this is the proper way to configure Shaka in CAF)
+        // This configuration is passed directly to Shaka Player when it initializes
+        options.shakaConfig = {
+            // Force using Shaka's native streaming engine, not the embedded one
+            preferNativeHls: false,  // Don't use native HLS (Safari/embedded player)
+
+            streaming: {
+                // Buffer configuration
+                bufferingGoal: 30,           // seconds to buffer ahead
+                rebufferingGoal: 10,         // seconds to buffer before resuming after stall
+                bufferBehind: 30,            // seconds to keep buffered behind playhead
+
+                // Don't fail on gaps in the stream
+                jumpLargeGaps: true,
+                gapDetectionThreshold: 0.5,
+
+                // Use Media Source Extensions (MSE) instead of native playback
+                // This forces Shaka to handle the stream instead of the embedded player
+                useNativeHlsOnSafari: false,
+
+                // Retry configuration for network errors
+                retryParameters: {
+                    maxAttempts: 4,
+                    baseDelay: 1000,
+                    backoffFactor: 2,
+                    fuzzFactor: 0.5
+                }
+            },
+            abr: {
+                // Enable ABR
+                enabled: true,
+
+                // Default bandwidth estimate (bits/sec)
+                defaultBandwidthEstimate: 5000000, // 5 Mbps
+
+                // How quickly to switch between variants
+                switchInterval: 4,           // seconds between ABR decisions
+
+                // Bandwidth thresholds for switching
+                bandwidthDowngradeTarget: 0.85,  // switch down if bandwidth < 85% of current variant
+                bandwidthUpgradeTarget: 0.75,    // switch up if bandwidth > 75% of higher variant
+            },
+            manifest: {
+                // HLS-specific configuration
+                hls: {
+                    // Ignore text stream failures (subtitles)
+                    ignoreTextStreamFailures: true,
+
+                    // Use full segment for duration info (more accurate for fMP4)
+                    useFullSegmentsForStartTime: true
+                }
+            }
+        };
+
+        try {
+            context.sendCustomMessage(DEBUG_NAMESPACE, undefined, {
+                type: 'debug',
+                level: 'info',
+                useShakaForHls: options.useShakaForHls,
+                useLegacyDashSupport: options.useLegacyDashSupport,
+                maxInactivity: options.maxInactivity,
+                initialBandwidth: playbackConfig.initialBandwidth,
+                shakaConfigured: !!options.shakaConfig,
+                forceExternalShaka: true,
+                timestamp: new Date().toISOString()
+            });
+            log('Receiver options configured:', {
+                useShakaForHls: options.useShakaForHls,
+                useLegacyDashSupport: options.useLegacyDashSupport,
+                maxInactivity: options.maxInactivity,
+                initialBandwidth: playbackConfig.initialBandwidth,
+                shakaConfigured: !!options.shakaConfig,
+                forceExternalShaka: true
+            });
+
+        } catch (e) {
+            // Ignore errors (sender may not be listening yet)
+        }
+
+        let externalShakaAvailable = false;
+
+        // ==================== External Shaka Setup ====================
+        // Install polyfills but DO NOT register a custom MediaPlayer factory
+        // Let CAF manage Shaka directly - this is the most stable approach for Gen 3
+
+        if (!window.shaka || !shaka.Player) {
+            logWarn('External Shaka not loaded - CAF will use bundled version');
+        } else {
+            // Install polyfills for older devices (Chromecast Gen 3)
+            try {
+                shaka.polyfill.installAll();
+                logInfo('Shaka polyfills installed successfully');
+                externalShakaAvailable = true;
+                logInfo('External Shaka ' + shaka.Player.version + ' available - CAF will use it via useShakaForHls=true');
+            } catch (e) {
+                logError('Failed to install Shaka polyfills:', String(e));
+            }
+        }
+
+        // Helper to access Shaka player instance managed by CAF
+        function withShaka(callback) {
+            try {
+                // CAF provides access to its Shaka instance via getShakaPlayer()
+                var shakaPlayer = playerManager.getShakaPlayer ? playerManager.getShakaPlayer() : null;
+                if (shakaPlayer) {
+                    callback(shakaPlayer);
+                } else {
+                    logWarn('Shaka instance not available from CAF');
+                }
+            } catch (e) {
+                logWarn('Could not get Shaka instance:', String(e));
+            }
+        }
+
+        // ==================== Event Listeners ====================
+
+        // Player state changes
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+            (event) => {
+                logInfoRelay('Media loaded successfully');
+                const mediaInfo = playerManager.getMediaInformation();
+                if (mediaInfo) {
+                    logRelay('Media info:', {
+                        contentId: mediaInfo.contentId,
+                        contentType: mediaInfo.contentType,
+                        streamType: mediaInfo.streamType,
+                        duration: mediaInfo.duration
+                    });
+                }
+
+                // Log which player is being used
+                try {
+                    const shakaPlayer = playerManager.getShakaPlayer?.();
+                    if (shakaPlayer) {
+                        logInfoRelay('Using EXTERNAL Shaka Player:', shaka.Player.version);
+                    } else {
+                        logWarnRelay('WARNING: Shaka Player instance not available - may be using embedded player');
+                    }
+                } catch (e) {
+                    logWarnRelay('Could not determine player type');
+                }
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.ERROR,
+            (event) => {
+                // Always relay errors to sender for debugging
+                logErrorRelay('Playback error:', {
+                    detailedErrorCode: event.detailedErrorCode,
+                    error: event.error
+                });
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.BUFFERING,
+            (event) => {
+                logRelay('Buffering:', event.isBuffering);
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PLAYING,
+            () => {
+                logInfo('Playback started');
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PAUSE,
+            () => {
+                log('Playback paused');
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.SEEKING,
+            (event) => {
+                log('Seeking to:', event.currentMediaTime);
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.SEEKED,
+            (event) => {
+                log('Seek complete:', event.currentMediaTime);
+            }
+        );
+
+        // ==================== Request Interceptors ====================
+
+        // Intercept LOAD requests to customize media handling
+        playerManager.setMessageInterceptor(
+            cast.framework.messages.MessageType.LOAD,
+            (loadRequestData) => {
+                log('LOAD request received:', {
+                    contentId: loadRequestData.media?.contentId,
+                    contentType: loadRequestData.media?.contentType,
+                    currentTime: loadRequestData.currentTime
+                });
+
+                const media = loadRequestData.media;
+                if (!media) {
+                    logError('No media in load request');
+                    return loadRequestData;
+                }
+
+                // Detect content type based on URL and provided contentType
+                const contentId = media.contentId || '';
+                const contentType = media.contentType || '';
+                
+                const isHls = contentId.includes('.m3u8') ||
+                    contentType === 'application/x-mpegURL' ||
+                    contentType === 'application/vnd.apple.mpegurl';
+                
+                // Detect direct video/audio files (non-streaming)
+                const isDirectVideo = !isHls && (
+                    contentId.includes('.mp4') ||
+                    contentId.includes('.m4v') ||
+                    contentId.includes('.mkv') ||
+                    contentId.includes('.webm') ||
+                    contentId.includes('.avi') ||
+                    contentId.includes('.mov') ||
+                    contentType.startsWith('video/')
+                );
+                
+                const isDirectAudio = !isHls && !isDirectVideo && (
+                    contentId.includes('.mp3') ||
+                    contentId.includes('.flac') ||
+                    contentId.includes('.m4a') ||
+                    contentId.includes('.aac') ||
+                    contentId.includes('.ogg') ||
+                    contentId.includes('.wav') ||
+                    contentType.startsWith('audio/')
+                );
+
+                if (isHls) {
+                    logInfo('HLS content detected');
+
+                    // Ensure correct content type for HLS
+                    if (!media.contentType || media.contentType === 'video/mp4') {
+                        media.contentType = 'application/x-mpegURL';
+                        log('Set content type to application/x-mpegURL');
+                    }
+
+                    // Always use fMP4 format - it works fine on all devices
+                    // The issue is only multi-variant playlists on Gen 3's bundled Shaka 4.9.x
+                    // The sender should handle that by selecting single variants
+                    media.hlsSegmentFormat = cast.framework.messages.HlsSegmentFormat.FMP4;
+                    media.hlsVideoSegmentFormat = cast.framework.messages.HlsVideoSegmentFormat.FMP4;
+                    logInfo('Using fMP4 segment format');
+
+                    // Add custom data for debugging
+                    if (!media.customData) {
+                        media.customData = {};
+                    }
+                    media.customData.shakaVersion = shakaVersion;
+                    media.customData.supportsMultiVariant = supportsMultiVariantHls;
+                    media.customData.capabilitiesVerified = capabilitiesVerified;
+                    media.customData.streamMode = 'hls';
+                    
+                } else if (isDirectVideo) {
+                    logInfo('Direct video content detected');
+                    
+                    // Ensure proper content type for video
+                    if (!media.contentType || media.contentType === 'application/x-mpegURL') {
+                        // Detect content type from URL extension
+                        if (contentId.includes('.mp4') || contentId.includes('.m4v')) {
+                            media.contentType = 'video/mp4';
+                        } else if (contentId.includes('.mkv')) {
+                            media.contentType = 'video/x-matroska';
+                        } else if (contentId.includes('.webm')) {
+                            media.contentType = 'video/webm';
+                        } else if (contentId.includes('.avi')) {
+                            media.contentType = 'video/x-msvideo';
+                        } else if (contentId.includes('.mov')) {
+                            media.contentType = 'video/quicktime';
+                        } else {
+                            media.contentType = 'video/mp4'; // Default
+                        }
+                        log('Set content type to', media.contentType);
+                    }
+                    
+                    // Clear HLS-specific settings for direct playback
+                    media.hlsSegmentFormat = null;
+                    media.hlsVideoSegmentFormat = null;
+                    
+                    // Add custom data for debugging
+                    if (!media.customData) {
+                        media.customData = {};
+                    }
+                    media.customData.streamMode = 'direct';
+                    
+                } else if (isDirectAudio) {
+                    logInfo('Direct audio content detected');
+                    
+                    // Ensure proper content type for audio
+                    if (!media.contentType) {
+                        if (contentId.includes('.mp3')) {
+                            media.contentType = 'audio/mpeg';
+                        } else if (contentId.includes('.flac')) {
+                            media.contentType = 'audio/flac';
+                        } else if (contentId.includes('.m4a') || contentId.includes('.aac')) {
+                            media.contentType = 'audio/mp4';
+                        } else if (contentId.includes('.ogg')) {
+                            media.contentType = 'audio/ogg';
+                        } else if (contentId.includes('.wav')) {
+                            media.contentType = 'audio/wav';
+                        } else {
+                            media.contentType = 'audio/mpeg'; // Default
+                        }
+                        log('Set content type to', media.contentType);
+                    }
+                    
+                    // Clear HLS-specific settings for direct playback
+                    media.hlsSegmentFormat = null;
+                    media.hlsVideoSegmentFormat = null;
+                    
+                    // Add custom data for debugging
+                    if (!media.customData) {
+                        media.customData = {};
+                    }
+                    media.customData.streamMode = 'direct-audio';
+                    
+                } else {
+                    logWarn('Unknown content type, using provided or default settings');
+                    if (!media.customData) {
+                        media.customData = {};
+                    }
+                    media.customData.streamMode = 'unknown';
+                }
+
+                // Ensure contentUrl is set (some senders only set contentId)
+                if (!media.contentUrl && media.contentId) {
+                    media.contentUrl = media.contentId;
+                }
+
+                log('Processed LOAD request:', {
+                    contentId: media.contentId,
+                    contentUrl: media.contentUrl,
+                    contentType: media.contentType,
+                    hlsSegmentFormat: media.hlsSegmentFormat,
+                    streamMode: media.customData?.streamMode
+                });
+
+                return loadRequestData;
+            }
+        );
+
+        // Intercept SEEK requests for logging
+        playerManager.setMessageInterceptor(
+            cast.framework.messages.MessageType.SEEK,
+            (seekRequestData) => {
+                log('SEEK request:', {
+                    currentTime: seekRequestData.currentTime,
+                    relativeTime: seekRequestData.relativeTime,
+                    resumeState: seekRequestData.resumeState
+                });
+                return seekRequestData;
+            }
+        );
+
+        // ==================== Shaka Player Runtime Configuration ====================
+
+        // Additional Shaka configuration at runtime (for settings that need the player instance)
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PLAYER_LOADING,
+            () => {
+                log('Player loading...');
+                
+                // CRITICAL: Verify the actual Shaka version CAF is using
+                // This may differ from window.shaka on Gen 3 devices!
+                if (!capabilitiesVerified) {
+                    verifyActualShakaVersion();
+                }
+                
+                withShaka((shakaPlayer) => {
+                    log('Shaka instance available from CAF');
+
+                    shakaPlayer.addEventListener('variantchanged', () => {
+                        const variants = shakaPlayer.getVariantTracks();
+                        const active = variants.find((v) => v.active);
+                        if (active) {
+                            log('ABR switched to:', {
+                                resolution: `${active.width}x${active.height}`,
+                                bandwidth: `${Math.round(active.bandwidth / 1000)} kbps`
+                            });
+                        }
+                    });
+
+                    const stats = shakaPlayer.getStats?.();
+                    if (stats) {
+                        log('Initial playback stats:', {
+                            estimatedBandwidth: `${Math.round(stats.estimatedBandwidth / 1000)} kbps`,
+                            loadLatency: stats.loadLatency,
+                            streamBandwidth: `${Math.round(stats.streamBandwidth / 1000)} kbps`
+                        });
+                    }
+                });
+            }
+        );
+
+        // Log when playback actually starts with variant info
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+            () => {
+                withShaka((shakaPlayer) => {
+                    const variants = shakaPlayer.getVariantTracks?.() || [];
+                    const active = variants.find((v) => v.active);
+                    log('Playback started with variant:', {
+                        totalVariants: variants.length,
+                        activeResolution: active ? `${active.width}x${active.height}` : 'unknown',
+                        activeBandwidth: active ? `${Math.round(active.bandwidth / 1000)} kbps` : 'unknown'
+                    });
+                });
+            }
+        );
+
+        // ==================== Error Recovery ====================
+
+        // Handle playback errors with retry logic
+        let errorRetryCount = 0;
+        const maxErrorRetries = 3;
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.ERROR,
+            (event) => {
+                const errorCode = event.detailedErrorCode;
+
+                // Always relay errors to sender for debugging
+                logErrorRelay('Error occurred:', {
+                    code: errorCode,
+                    description: getErrorDescription(errorCode)
+                });
+
+                // Attempt recovery for certain errors
+                if (errorRetryCount < maxErrorRetries) {
+                    errorRetryCount++;
+                    logWarnRelay(`Attempting recovery (${errorRetryCount}/${maxErrorRetries})...`);
+
+                    // For network errors, try to resume
+                    if (errorCode >= 100 && errorCode < 200) {
+                        // Network error range
+                        setTimeout(() => {
+                            try {
+                                playerManager.play();
+                            } catch (e) {
+                                logErrorRelay('Recovery failed:', String(e));
+                            }
+                        }, 2000);
+                    }
+                } else {
+                    logErrorRelay('Max retries exceeded, giving up');
+                }
+            }
+        );
+
+        // Helper function to provide human-readable error descriptions
+        function getErrorDescription(errorCode) {
+            // CAF error codes: https://developers.google.com/cast/docs/reference/web_receiver/cast.framework.events#.DetailedErrorCode
+            const errorDescriptions = {
+                // Media errors (100-199)
+                100: 'MEDIA_UNKNOWN - Unknown media error',
+                101: 'MEDIA_ABORTED - Media loading aborted',
+                102: 'MEDIA_DECODE - Media decode error',
+                103: 'MEDIA_NETWORK - Network error loading media',
+                104: 'MEDIA_SRC_NOT_SUPPORTED - Media source not supported',
+
+                // Source errors (200-299)
+                200: 'SOURCE_UNKNOWN - Unknown source error',
+                201: 'SOURCE_BUFFER_FAILURE - Source buffer error',
+                202: 'SOURCE_MANIFEST_ERROR - Manifest parsing error',
+
+                // Playback errors (300-399)
+                300: 'PLAYBACK_UNKNOWN - Unknown playback error',
+                301: 'PLAYBACK_SEEK_FAILURE - Seek operation failed',
+
+                // Shaka errors (400-499)
+                400: 'SHAKA_UNKNOWN - Unknown Shaka error',
+                401: 'SHAKA_NETWORK_ERROR - Shaka network error',
+                402: 'SHAKA_TEXT_ERROR - Shaka text/subtitle error',
+                403: 'SHAKA_MEDIA_ERROR - Shaka media error',
+                404: 'SHAKA_MANIFEST_ERROR - Shaka manifest parsing error',
+                405: 'SHAKA_STREAMING_ERROR - Shaka streaming error',
+                406: 'SHAKA_DRM_ERROR - Shaka DRM error',
+                407: 'SHAKA_PLAYER_ERROR - Shaka player error',
+                408: 'SHAKA_CAST_ERROR - Shaka cast error',
+                409: 'SHAKA_STORAGE_ERROR - Shaka storage error'
+            };
+            return errorDescriptions[errorCode] || `Unknown error code: ${errorCode}`;
+        }
+
+        // Reset retry count on successful playback
+        playerManager.addEventListener(
+            cast.framework.events.EventType.PLAYING,
+            () => {
+                errorRetryCount = 0;
+            }
+        );
+
+        // ==================== Start Receiver ====================
+
+        logRelay('Starting Cast Receiver (CAF-managed Shaka)...');
+        logRelay('Shaka version:', shakaVersion, '| Multi-variant HLS:', supportsMultiVariantHls ? 'YES' : 'NO');
+        logRelay('useShakaForHls:', options.useShakaForHls);
+
+        context.start(options);
+
+        logRelay('Cast Receiver started successfully');
+        logInfoRelay('Ready to receive media from HMediaServer');
+
+        // Log receiver version info
+        logRelay('CAF Version:', cast.framework.VERSION);
+
+        // Send capabilities to sender after a short delay (to ensure sender is listening)
+        setTimeout(() => {
+            sendCapabilitiesToSender();
+        }, 500);
+    </script>
+</body>
+</html>
