@@ -176,6 +176,22 @@
         // Custom namespace for sending debug/capability messages back to the sender (browser)
         const DEBUG_NAMESPACE = 'urn:x-cast:com.hmediaserver.debug';
 
+        // Custom namespace for playlist/state management between sender and receiver
+        const PLAYLIST_NAMESPACE = 'urn:x-cast:com.hmediaserver.playlist';
+
+        // Receiver-side playlist state
+        // When the sender provides a playlist, the receiver owns auto-advance so it
+        // survives sender sleep/disconnect and supports multi-device control.
+        let receiverPlaylist = {
+            ids: [],           // Content ID array
+            index: -1,         // Current position (-1 = no playlist)
+            serverOrigin: '',  // Server origin for API calls (e.g. https://media.example.com)
+            authToken: null,   // JWT auth token for API calls
+            mediaTitle: null,  // Current media title
+            chaptersUrl: null, // Current chapters VTT URL
+            returnUrl: null    // Return URL for sender navigation
+        };
+
         // Send receiver capabilities to the sender
         // IMPORTANT: The sender should use these capabilities to decide:
         // - If supportsMultiVariantHls=false, select best single variant (not master.m3u8)
@@ -317,16 +333,231 @@
             if (event.data?.type === 'getCapabilities') {
                 sendCapabilitiesToSender();
             }
-            // Could handle other commands here (e.g., toggle debug overlay)
         });
+
+        // ==================== Playlist Message Handler ====================
+
+        context.addCustomMessageListener(PLAYLIST_NAMESPACE, (event) => {
+            const data = event.data;
+            if (!data || !data.type) return;
+
+            log('Playlist message from sender:', data.type);
+
+            switch (data.type) {
+                case 'setPlaylist':
+                    // Sender provides playlist state so the receiver can auto-advance
+                    receiverPlaylist.ids = Array.isArray(data.ids) ? data.ids : [];
+                    receiverPlaylist.index = typeof data.index === 'number' ? data.index : 0;
+                    receiverPlaylist.serverOrigin = data.serverOrigin || '';
+                    receiverPlaylist.authToken = data.authToken || null;
+                    receiverPlaylist.mediaTitle = data.mediaTitle || null;
+                    receiverPlaylist.chaptersUrl = data.chaptersUrl || null;
+                    receiverPlaylist.returnUrl = data.returnUrl || null;
+                    log('Playlist set on receiver:', {
+                        total: receiverPlaylist.ids.length,
+                        index: receiverPlaylist.index,
+                        serverOrigin: receiverPlaylist.serverOrigin
+                    });
+                    break;
+
+                case 'getState':
+                    // A sender (possibly a second device) is requesting current state
+                    sendReceiverState();
+                    break;
+
+                case 'playNext':
+                    playNextOnReceiver();
+                    break;
+
+                case 'playPrevious':
+                    playPreviousOnReceiver();
+                    break;
+            }
+        });
+
+        /**
+         * Broadcast the receiver's current state to all connected senders.
+         * Enables a second device to restore full context (title, playlist, chapters).
+         */
+        function sendReceiverState() {
+            const mediaInfo = playerManager.getMediaInformation();
+            const hasPlaylist = receiverPlaylist.ids.length > 1;
+
+            const state = {
+                type: 'state',
+                mediaTitle: receiverPlaylist.mediaTitle || mediaInfo?.metadata?.title || null,
+                chaptersUrl: receiverPlaylist.chaptersUrl || null,
+                returnUrl: receiverPlaylist.returnUrl || null,
+                contentId: hasPlaylist && receiverPlaylist.index >= 0
+                    ? receiverPlaylist.ids[receiverPlaylist.index]
+                    : null,
+                playlist: {
+                    ids: receiverPlaylist.ids,
+                    index: receiverPlaylist.index,
+                    total: receiverPlaylist.ids.length,
+                    hasNext: hasPlaylist && receiverPlaylist.index < receiverPlaylist.ids.length - 1,
+                    hasPrevious: hasPlaylist && receiverPlaylist.index > 0
+                }
+            };
+
+            try {
+                context.sendCustomMessage(PLAYLIST_NAMESPACE, undefined, state);
+                log('Sent receiver state to senders:', { title: state.mediaTitle, playlistTotal: state.playlist.total });
+            } catch (e) {
+                log('Error sending receiver state:', String(e));
+            }
+        }
+
+        /**
+         * Notify all connected senders that the playlist item changed.
+         */
+        function broadcastPlaylistItemChanged(title, index, total) {
+            try {
+                context.sendCustomMessage(PLAYLIST_NAMESPACE, undefined, {
+                    type: 'playlistItemChanged',
+                    title: title,
+                    index: index,
+                    total: total,
+                    contentId: receiverPlaylist.ids[index] || null,
+                    chaptersUrl: receiverPlaylist.chaptersUrl || null
+                });
+                log('Broadcast playlist item changed:', { title, index, total });
+            } catch (e) {
+                log('Error broadcasting playlist change:', String(e));
+            }
+        }
+
+        /**
+         * Notify all connected senders that the playlist has ended.
+         */
+        function broadcastPlaybackEnded() {
+            try {
+                context.sendCustomMessage(PLAYLIST_NAMESPACE, undefined, {
+                    type: 'playbackEnded'
+                });
+                log('Broadcast playback ended');
+            } catch (e) {
+                log('Error broadcasting playback ended:', String(e));
+            }
+        }
+
+        /**
+         * Load a playlist item by index on the receiver.
+         * Fetches stream URL and metadata from the server API.
+         */
+        async function loadPlaylistItemOnReceiver(index) {
+            if (index < 0 || index >= receiverPlaylist.ids.length) return false;
+
+            const contentId = receiverPlaylist.ids[index];
+            receiverPlaylist.index = index;
+            log('Receiver loading playlist item:', { index, contentId });
+
+            try {
+                const headers = { 'Accept': 'application/json' };
+                if (receiverPlaylist.authToken) {
+                    headers['Authorization'] = 'Bearer ' + receiverPlaylist.authToken;
+                }
+
+                // Fetch stream URL
+                const streamResp = await fetch(
+                    receiverPlaylist.serverOrigin + '/api/content/' + contentId + '/stream?profile=-1',
+                    { headers }
+                );
+                if (!streamResp.ok) {
+                    logErrorRelay('Failed to fetch stream URL for playlist item ' + index + ': ' + streamResp.status);
+                    return false;
+                }
+                const streamData = await streamResp.json();
+                const streamUrl = streamData.url;
+                receiverPlaylist.chaptersUrl = streamData.chaptersUrl || null;
+
+                // Fetch content metadata for title
+                let title = 'Track ' + (index + 1);
+                try {
+                    const contentResp = await fetch(
+                        receiverPlaylist.serverOrigin + '/api/content/' + contentId,
+                        { headers }
+                    );
+                    if (contentResp.ok) {
+                        const contentData = await contentResp.json();
+                        title = contentData.title || contentData.pathSegment || title;
+                    }
+                } catch (e) {
+                    logWarnRelay('Could not fetch content title: ' + String(e));
+                }
+
+                receiverPlaylist.mediaTitle = title;
+
+                // Build absolute stream URL
+                let absoluteUrl = streamUrl;
+                if (streamUrl.startsWith('/')) {
+                    absoluteUrl = receiverPlaylist.serverOrigin + streamUrl;
+                }
+
+                // Determine content type and build media info
+                const isHls = absoluteUrl.includes('.m3u8');
+                const contentType = isHls ? 'application/x-mpegURL' : 'video/mp4';
+
+                const mediaInfo = new cast.framework.messages.MediaInformation();
+                mediaInfo.contentId = absoluteUrl;
+                mediaInfo.contentUrl = absoluteUrl;
+                mediaInfo.contentType = contentType;
+                mediaInfo.streamType = cast.framework.messages.StreamType.BUFFERED;
+                mediaInfo.metadata = new cast.framework.messages.GenericMediaMetadata();
+                mediaInfo.metadata.title = title;
+
+                if (isHls) {
+                    mediaInfo.hlsSegmentFormat = cast.framework.messages.HlsSegmentFormat.FMP4;
+                    mediaInfo.hlsVideoSegmentFormat = cast.framework.messages.HlsVideoSegmentFormat.FMP4;
+                }
+
+                const loadRequest = new cast.framework.messages.LoadRequestData();
+                loadRequest.media = mediaInfo;
+                loadRequest.autoplay = true;
+                loadRequest.currentTime = 0;
+
+                playerManager.load(loadRequest).then(() => {
+                    logInfoRelay('Receiver loaded playlist item: ' + title);
+                    broadcastPlaylistItemChanged(title, index, receiverPlaylist.ids.length);
+                }).catch((e) => {
+                    logErrorRelay('Receiver failed to load playlist item: ' + String(e));
+                });
+
+                return true;
+            } catch (error) {
+                logErrorRelay('Error loading playlist item on receiver: ' + String(error));
+                return false;
+            }
+        }
+
+        /**
+         * Advance to the next playlist item on the receiver.
+         */
+        function playNextOnReceiver() {
+            if (receiverPlaylist.ids.length === 0 || receiverPlaylist.index >= receiverPlaylist.ids.length - 1) {
+                return false;
+            }
+            return loadPlaylistItemOnReceiver(receiverPlaylist.index + 1);
+        }
+
+        /**
+         * Go to the previous playlist item on the receiver.
+         */
+        function playPreviousOnReceiver() {
+            if (receiverPlaylist.ids.length === 0 || receiverPlaylist.index <= 0) {
+                return false;
+            }
+            return loadPlaylistItemOnReceiver(receiverPlaylist.index - 1);
+        }
 
         // ==================== Receiver Options ====================
 
         const options = new cast.framework.CastReceiverOptions();
 
-        // Register the custom debug namespace
+        // Register custom namespaces
         options.customNamespaces = {
-            [DEBUG_NAMESPACE]: cast.framework.system.MessageType.JSON
+            [DEBUG_NAMESPACE]: cast.framework.system.MessageType.JSON,
+            [PLAYLIST_NAMESPACE]: cast.framework.system.MessageType.JSON
         };
 
         // ==================== SHAKA PLAYER CONFIGURATION ====================
@@ -892,6 +1123,26 @@
             cast.framework.events.EventType.PLAYING,
             () => {
                 errorRetryCount = 0;
+            }
+        );
+
+        // ==================== Receiver-Side Playlist Auto-Advance ====================
+        // When media finishes, the receiver advances the playlist independently of the
+        // sender. This survives sender sleep/disconnect and supports multi-device control.
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.MEDIA_FINISHED,
+            () => {
+                log('Media finished on receiver');
+
+                if (receiverPlaylist.ids.length > 1 &&
+                    receiverPlaylist.index < receiverPlaylist.ids.length - 1) {
+                    logInfoRelay('Auto-advancing to next playlist item on receiver');
+                    playNextOnReceiver();
+                } else {
+                    logInfoRelay('Playlist ended (no more items)');
+                    broadcastPlaybackEnded();
+                }
             }
         );
 
