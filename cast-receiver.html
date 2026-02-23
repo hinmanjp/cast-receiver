@@ -138,6 +138,85 @@
         function logWarn(...args) { debugLog('warn', ...args); }
         function logError(...args) { debugLog('error', ...args); }
 
+        // ==================== On-The-Fly Remux State ====================
+
+        // Track the time offset for on-the-fly remux streams.
+        // When seeking, we reload the stream at ?start=<seconds>, so the player's
+        // local time starts from 0 but the absolute position is offset.
+        let remuxTimeOffset = 0;
+
+        /**
+         * Get the current absolute playback time for on-the-fly remux streams.
+         * Absolute time = time offset (from URL ?start=) + local player position.
+         */
+        function getCurrentAbsoluteTime() {
+            const localTime = playerManager.getCurrentTimeSec?.() || 0;
+            return remuxTimeOffset + localTime;
+        }
+
+        /**
+         * Reload the on-the-fly remux stream at a specific absolute time.
+         * Builds a new URL with ?start=<time> and loads it on the receiver.
+         */
+        function reloadRemuxAtTime(absoluteSeconds) {
+            const mediaInfo = playerManager.getMediaInformation();
+            if (!mediaInfo?.customData?.baseUrl) {
+                logError('Cannot reload remux: no base URL stored');
+                return;
+            }
+
+            const baseUrl = mediaInfo.customData.baseUrl;
+            const sessionId = mediaInfo.customData.remuxSessionId || '';
+            const newUrl = baseUrl + '?start=' + absoluteSeconds.toFixed(1)
+                + (sessionId ? '&session=' + sessionId : '');
+
+            log('Reloading remux stream at', absoluteSeconds.toFixed(1), ':', newUrl);
+
+            remuxTimeOffset = absoluteSeconds;
+
+            // Build a new load request
+            const newMediaInfo = new cast.framework.messages.MediaInformation();
+            newMediaInfo.contentId = newUrl;
+            newMediaInfo.contentUrl = newUrl;
+            newMediaInfo.contentType = 'video/mp4';
+            newMediaInfo.streamType = cast.framework.messages.StreamType.BUFFERED;
+
+            // Preserve metadata from original load
+            if (mediaInfo.metadata) {
+                newMediaInfo.metadata = mediaInfo.metadata;
+            }
+
+            // Preserve duration hint
+            if (mediaInfo.customData?.durationHint > 0) {
+                newMediaInfo.duration = mediaInfo.customData.durationHint;
+            }
+
+            // Preserve custom data and update offset
+            newMediaInfo.customData = Object.assign({}, mediaInfo.customData);
+            newMediaInfo.customData.timeOffset = absoluteSeconds;
+
+            const loadRequest = new cast.framework.messages.LoadRequestData();
+            loadRequest.media = newMediaInfo;
+            loadRequest.autoplay = true;
+            loadRequest.currentTime = 0; // Start at beginning of new stream
+
+            playerManager.load(loadRequest).then(() => {
+                log('Remux reload complete at', absoluteSeconds.toFixed(1));
+
+                // Notify senders of the seek result
+                try {
+                    context.sendCustomMessage(DEBUG_NAMESPACE, undefined, {
+                        type: 'remuxSeekComplete',
+                        absoluteTime: absoluteSeconds,
+                        timestamp: new Date().toISOString()
+                    });
+                } catch (e) { /* ignore */ }
+            }).catch((e) => {
+                logError('Remux reload failed:', String(e));
+                remuxTimeOffset = mediaInfo.customData.timeOffset || 0; // Restore previous offset
+            });
+        }
+
         // ==================== Cast Receiver Setup ====================
 
         log('HMediaServer Cast Receiver initializing...');
@@ -755,6 +834,22 @@
                     });
                 }
 
+                // Track time offset for on-the-fly remux streams
+                if (mediaInfo?.customData?.isOnTheFlyRemux) {
+                    remuxTimeOffset = mediaInfo.customData.timeOffset || 0;
+                    log('On-the-fly remux loaded, time offset:', remuxTimeOffset);
+
+                    // Override duration if fMP4 pipe reports Infinity
+                    if (mediaInfo.customData.durationHint > 0) {
+                        const reportedDuration = playerManager.getDurationSec?.() || 0;
+                        if (!Number.isFinite(reportedDuration) || reportedDuration <= 0) {
+                            log('Setting duration from hint:', mediaInfo.customData.durationHint);
+                        }
+                    }
+                } else {
+                    remuxTimeOffset = 0;
+                }
+
                 // Log which player is being used
                 try {
                     const shakaPlayer = playerManager.getShakaPlayer?.();
@@ -862,7 +957,46 @@
                     contentType.startsWith('audio/')
                 );
 
-                if (isHls) {
+                // Detect on-the-fly remux streams
+                const isOnTheFlyRemux = contentId.includes('/stream/remux/');
+
+                if (isOnTheFlyRemux) {
+                    logInfo('On-the-fly remux stream detected');
+                    media.contentType = 'video/mp4';
+                    media.hlsSegmentFormat = null;
+                    media.hlsVideoSegmentFormat = null;
+
+                    if (!media.customData) media.customData = {};
+                    media.customData.streamMode = 'remux-live';
+                    media.customData.isOnTheFlyRemux = true;
+                    media.customData.baseUrl = contentId.split('?')[0]; // Strip any existing ?start=
+                    media.customData.timeOffset = 0;
+                    // Preserve the session ID from the URL for seek slot reuse
+                    const urlParams = new URLSearchParams(contentId.split('?')[1] || '');
+                    media.customData.remuxSessionId = urlParams.get('session') || '';
+
+                    // Preserve duration hint from sender customData
+                    if (loadRequestData.media?.customData?.durationHint > 0) {
+                        media.customData.durationHint = loadRequestData.media.customData.durationHint;
+                        media.duration = loadRequestData.media.customData.durationHint;
+                    }
+
+                    // If a start time was provided, append it to the URL
+                    if (loadRequestData.currentTime > 0) {
+                        const startTime = loadRequestData.currentTime;
+                        const sessionParam = media.customData.remuxSessionId
+                            ? '&session=' + media.customData.remuxSessionId : '';
+                        media.contentId = media.customData.baseUrl + '?start=' + startTime.toFixed(1) + sessionParam;
+                        media.contentUrl = media.contentId;
+                        media.customData.timeOffset = startTime;
+                        remuxTimeOffset = startTime;
+                        loadRequestData.currentTime = 0; // Reset — player starts at 0:00 of new stream
+                        log('On-the-fly remux: starting at', startTime, 'via URL');
+                    } else {
+                        remuxTimeOffset = 0;
+                    }
+
+                } else if (isHls) {
                     logInfo('HLS content detected');
 
                     // Ensure correct content type for HLS
@@ -886,7 +1020,7 @@
                     media.customData.supportsMultiVariant = supportsMultiVariantHls;
                     media.customData.capabilitiesVerified = capabilitiesVerified;
                     media.customData.streamMode = 'hls';
-                    
+
                 } else if (isDirectVideo) {
                     logInfo('Direct video content detected');
                     
@@ -975,10 +1109,36 @@
             }
         );
 
-        // Intercept SEEK requests for logging
+        // Intercept SEEK requests for on-the-fly remux streams
         playerManager.setMessageInterceptor(
             cast.framework.messages.MessageType.SEEK,
             (seekRequestData) => {
+                const mediaInfo = playerManager.getMediaInformation();
+
+                if (mediaInfo?.customData?.isOnTheFlyRemux) {
+                    // On-the-fly remux: cannot seek natively — must reload with ?start=
+                    const targetTime = seekRequestData.currentTime;
+
+                    if (targetTime == null || targetTime === undefined) {
+                        // Relative seek — compute absolute target
+                        const relativeTime = seekRequestData.relativeTime || 0;
+                        const currentAbsolute = getCurrentAbsoluteTime();
+                        const absoluteTarget = Math.max(0, currentAbsolute + relativeTime);
+
+                        log('On-the-fly remux: relative seek', relativeTime,
+                            '→ reload at', absoluteTarget.toFixed(1));
+                        reloadRemuxAtTime(absoluteTarget);
+                    } else {
+                        log('On-the-fly remux: absolute seek to', targetTime.toFixed(1),
+                            '→ reload');
+                        reloadRemuxAtTime(targetTime);
+                    }
+
+                    // Return null to suppress native seek (which would fail)
+                    return null;
+                }
+
+                // Non-remux streams: pass through to native seek
                 log('SEEK request:', {
                     currentTime: seekRequestData.currentTime,
                     relativeTime: seekRequestData.relativeTime,
