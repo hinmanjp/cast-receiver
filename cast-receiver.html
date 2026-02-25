@@ -271,6 +271,106 @@
             returnUrl: null    // Return URL for sender navigation
         };
 
+        // ==================== Playback Tracking (Heartbeat/Stop) ====================
+        // Tracks on-demand remux file usage via HTTP calls back to the server.
+        // Data is extracted from customData on LOAD requests.
+        let trackingState = {
+            technicalMetadataId: null,
+            serverBaseUrl: null,
+            trackingToken: null,
+            sessionId: null,          // UUID generated per media load
+            heartbeatIntervalId: null
+        };
+
+        function generateUuid() {
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+                const r = Math.random() * 16 | 0;
+                const v = c === 'x' ? r : (r & 0x3 | 0x8);
+                return v.toString(16);
+            });
+        }
+
+        function startPlaybackTracking(tmId, serverBase, token) {
+            stopPlaybackTracking();
+
+            if (!tmId || !serverBase) return;
+
+            trackingState.technicalMetadataId = tmId;
+            trackingState.serverBaseUrl = serverBase;
+            trackingState.trackingToken = token;
+            trackingState.sessionId = generateUuid();
+
+            log('Starting playback tracking: tmId=' + tmId + ', sessionId=' + trackingState.sessionId);
+
+            // Send initial heartbeat
+            sendTrackingHeartbeat();
+
+            // Send heartbeat every 60 seconds
+            trackingState.heartbeatIntervalId = setInterval(sendTrackingHeartbeat, 60000);
+        }
+
+        function stopPlaybackTracking() {
+            if (trackingState.heartbeatIntervalId) {
+                clearInterval(trackingState.heartbeatIntervalId);
+                trackingState.heartbeatIntervalId = null;
+            }
+
+            if (trackingState.sessionId && trackingState.serverBaseUrl) {
+                sendTrackingStopped();
+            }
+
+            trackingState.technicalMetadataId = null;
+            trackingState.sessionId = null;
+        }
+
+        function sendTrackingHeartbeat() {
+            if (!trackingState.sessionId || !trackingState.serverBaseUrl) return;
+
+            const url = trackingState.serverBaseUrl + '/api/playback/heartbeat';
+            const headers = { 'Content-Type': 'application/json' };
+            if (trackingState.trackingToken) {
+                headers['Authorization'] = 'Bearer ' + trackingState.trackingToken;
+            }
+
+            fetch(url, {
+                method: 'POST',
+                headers: headers,
+                body: JSON.stringify({
+                    technicalMetadataId: trackingState.technicalMetadataId,
+                    sessionId: trackingState.sessionId,
+                    sessionType: 2 // Cast
+                })
+            }).then(resp => {
+                if (!resp.ok) log('Heartbeat failed: ' + resp.status);
+            }).catch(e => {
+                log('Heartbeat error: ' + String(e));
+            });
+        }
+
+        function sendTrackingStopped() {
+            if (!trackingState.sessionId || !trackingState.serverBaseUrl) return;
+
+            const url = trackingState.serverBaseUrl + '/api/playback/stopped';
+            const headers = { 'Content-Type': 'application/json' };
+            if (trackingState.trackingToken) {
+                headers['Authorization'] = 'Bearer ' + trackingState.trackingToken;
+            }
+
+            // Use sendBeacon for reliability on session end, with fetch as fallback
+            const body = JSON.stringify({ sessionId: trackingState.sessionId });
+            try {
+                if (navigator.sendBeacon) {
+                    const blob = new Blob([body], { type: 'application/json' });
+                    navigator.sendBeacon(url, blob);
+                } else {
+                    fetch(url, { method: 'POST', headers: headers, body: body })
+                        .catch(() => { /* fire-and-forget */ });
+                }
+            } catch (e) {
+                log('Stopped event error: ' + String(e));
+            }
+        }
+
         // Send receiver capabilities to the sender
         // IMPORTANT: The sender should use these capabilities to decide:
         // - If supportsMultiVariantHls=false, select best single variant (not master.m3u8)
@@ -1105,6 +1205,17 @@
                     streamMode: media.customData?.streamMode
                 });
 
+                // Extract playback tracking data from customData
+                if (media.customData) {
+                    const tmId = media.customData.technicalMetadataId;
+                    const serverBase = media.customData.serverBaseUrl;
+                    const token = media.customData.trackingToken ||
+                                  receiverPlaylist.authToken; // Fallback to playlist auth
+                    if (tmId && serverBase) {
+                        startPlaybackTracking(tmId, serverBase, token);
+                    }
+                }
+
                 return loadRequestData;
             }
         );
@@ -1295,6 +1406,9 @@
             () => {
                 log('Media finished on receiver');
 
+                // Stop playback tracking for the finished media
+                stopPlaybackTracking();
+
                 if (receiverPlaylist.ids.length > 1 &&
                     receiverPlaylist.index < receiverPlaylist.ids.length - 1) {
                     logInfoRelay('Auto-advancing to next playlist item on receiver');
@@ -1307,6 +1421,15 @@
         );
 
         // ==================== Start Receiver ====================
+
+        // Stop playback tracking when receiver shuts down
+        context.addEventListener(
+            cast.framework.system.EventType.SHUTDOWN,
+            () => {
+                log('Receiver shutting down');
+                stopPlaybackTracking();
+            }
+        );
 
         logRelay('Starting Cast Receiver (CAF-managed Shaka)...');
         logRelay('Shaka version:', shakaVersion, '| Multi-variant HLS:', supportsMultiVariantHls ? 'YES' : 'NO');
